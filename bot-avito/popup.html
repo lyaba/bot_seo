@@ -1,0 +1,20 @@
+<!doctype html>
+<html lang="ru">
+  <head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <title>Авито Авто</title>
+    <link rel="stylesheet" href="popup.css">
+    <script type="module" src="popup.js"></script>
+  </head>
+  <body>
+    <h1>Авито Авто</h1>
+    <p>Откройте выдачу Авито с нужным городом и фильтрами.</p>
+    <form>
+      <label for="listing">Ссылка на магазин, объявление или его номер</label>
+      <input id="listing" type="text" spellcheck="false" autocomplete="off" required>
+      <button type="submit">Проверить позицию</button>
+    </form>
+    <p id="result" role="status" aria-atomic="true"></p>
+  </body>
+</html>

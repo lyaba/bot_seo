@@ -1,0 +1,14 @@
+{
+  "name": "bot-avito",
+  "version": "1.0.0",
+  "private": true,
+  "scripts": {
+    "start": "node run.mjs"
+  },
+  "engines": {
+    "node": ">=22"
+  },
+  "dependencies": {
+    "puppeteer-core": "24.42.0"
+  }
+}
