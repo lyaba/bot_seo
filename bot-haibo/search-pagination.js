@@ -8,6 +8,14 @@ function searchUrl(value) {
   } catch { return null; }
 }
 
+function withYandexSearchRegion(value) {
+  const url = searchUrl(value);
+  if (!url) return null;
+  const regions = url.searchParams.getAll('lr');
+  if (regions.length !== 1 || regions[0] !== '43') url.searchParams.set('lr', '43');
+  return url.href;
+}
+
 function pageIndex(value) {
   const url = searchUrl(value);
   const p = url?.searchParams.get('p') ?? '0';
@@ -49,6 +57,7 @@ async function openResultsPage(page, base, pageNumber, { navigate, solveCaptcha,
   // Keep the original search URL: a CAPTCHA/error document is never a pagination base.
   const requestedUrl = resultsPageUrl(base, pageNumber);
   const query = searchUrl(base).searchParams.get('text');
+  const region = searchUrl(base).searchParams.get('lr');
   try {
     for (let attempt = 0; attempt < 2; attempt++) {
       const response = await navigate(page, requestedUrl);
@@ -65,6 +74,8 @@ async function openResultsPage(page, base, pageNumber, { navigate, solveCaptcha,
         !!document.querySelector(selector), { timeout: 5000 }, RESULT_SELECTOR);
       const state = await readSearchPage(page);
       if (!confirmedSearchPage(state, pageNumber, query)) return { ok: false, reason: 'pagination-page-unconfirmed' };
+      const actualRegion = searchUrl(state.url).searchParams.get('lr');
+      if (region && actualRegion && actualRegion !== region) return { ok: false, reason: 'pagination-region-mismatch' };
       if (seen.has(state.signature)) return { ok: false, reason: 'pagination-repeated-results' };
       return { ok: true, state };
     }
@@ -73,4 +84,4 @@ async function openResultsPage(page, base, pageNumber, { navigate, solveCaptcha,
   }
 }
 
-module.exports = { resultsPageUrl, readSearchPage, confirmedSearchPage, openResultsPage };
+module.exports = { withYandexSearchRegion, resultsPageUrl, readSearchPage, confirmedSearchPage, openResultsPage };

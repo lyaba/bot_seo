@@ -1,0 +1,17 @@
+[Unit]
+Description=Bot SEO isolated Qwen3-VL image service
+After=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory=/home/marat_admin/bot-seo-vision
+ExecStart=/bin/bash /home/marat_admin/bot-seo-vision/start-server.sh
+Restart=on-failure
+RestartSec=5
+MemoryHigh=12G
+MemoryMax=16G
+CPUQuota=400%
+TasksMax=128
+
+[Install]
+WantedBy=default.target

@@ -5,11 +5,12 @@ const path = require('path');
 const fs = require('fs');
 const proxies = require('./proxies');
 const { searchViaForm } = require('./search-input');
-const { readSearchPage, confirmedSearchPage, openResultsPage } = require('./search-pagination');
+const { withYandexSearchRegion, readSearchPage, confirmedSearchPage, openResultsPage } = require('./search-pagination');
 const { normalizeIp, openIpProfileSession } = require('./ip-profile');
 const { runBoundedWarmVisit } = require('./warmup-guard');
 const { limitWarmupTraffic } = require('./warmup-traffic');
 const { captchaCleared, CAPTCHA_ALREADY_CLEARED, isNavigationContextError } = require('./captcha-state');
+const { solveYandexImages, solveYandexText, solveYandexSilhouette, ensureVisionService, loadVisionConfig } = require('./yandex-vision');
 const { prepareSiteBrowsing, collectVisibleInternalLinks, openInternalLink, pageKey, readScrollState } = require('./site-navigation');
 const { matchesTarget, failedVisit, arrivalResult, followSearchLink, formatVisitSummary } = require('./visit-result');
 
@@ -26,6 +27,9 @@ function rand(min, max) {
 function safeFilePart(value) {
   return String(value || 'unknown').replace(/[^a-z0-9а-яё._-]+/giu, '_').replace(/^_+|_+$/g, '');
 }
+
+const CAPTCHA_MANUAL_ONLY = process.env.HAIBO_CAPTCHA_MANUAL_ONLY === '1';
+const MANUAL_CAPTCHA_TIMEOUT_MS = Number(process.env.HAIBO_MANUAL_CAPTCHA_TIMEOUT_MS || 600000);
 
 // ─── SmartCaptcha image capture (ImageToTextTask input) ──
 
@@ -759,6 +763,83 @@ async function authenticateIfNeeded(page, proxyAuth) {
 // handled by following retpath.
 async function solveCaptcha(page, proxyAuth, device = 'desktop', label = 'captcha') {
   if (await captchaCleared(page, 'before checkbox')) return true;
+  if (CAPTCHA_MANUAL_ONLY) {
+    const manualVision = loadVisionConfig();
+    const finishClear = async (note) => {
+      console.log(note);
+      // The redirect to the search results is not instant. Wait until the
+      // results page has actually rendered, otherwise readSearchPage sees an
+      // empty page, reports a failed visit, and the browser closes immediately.
+      const settle = Date.now() + 20000;
+      while (!page.isClosed() && Date.now() < settle) {
+        await sleep(1000);
+        const settled = await page.evaluate(() => {
+          const u = window.location.href;
+          if (!/search|yandsearch/i.test(u)) return false;
+          return !!(document.querySelector('.serp-item, [class*="organic"], [class*="result"], #search-result, .content__left'));
+        }).catch(() => false);
+        if (settled) break;
+      }
+      await sleep(rand(1000, 2000));
+      return true;
+    };
+    console.log('Yandex CAPTCHA: auto-checkbox + vision auto-solve + manual fallback (up to 10 minutes).');
+    await page.bringToFront().catch(() => {});
+    // 1) Auto-click the "Я не робот" checkbox. If it passes, the wall clears;
+    //    otherwise the image grid appears for vision.
+    const checkboxClicked = await tryClickCaptchaCheckbox(page, device);
+    if (checkboxClicked) console.log('  Checkbox auto-clicked.');
+    if (await captchaCleared(page, 'after auto checkbox')) {
+      return await finishClear('  ✓ Yandex CAPTCHA cleared after checkbox auto-click.');
+    }
+    // 2) Wait loop: re-click the checkbox periodically + auto-solve image grid.
+    const deadline = Date.now() + MANUAL_CAPTCHA_TIMEOUT_MS;
+    let nextVisionAt = 0;
+    let nextCheckboxAt = Date.now() + 25000;
+    while (!page.isClosed() && Date.now() < deadline) {
+      await sleep(1000);
+      if (!isCaptchaPage(page.url())) {
+        return await finishClear('  ✓ Yandex CAPTCHA cleared; continuing search.');
+      }
+      if (Date.now() >= nextCheckboxAt) {
+        nextCheckboxAt = Date.now() + 25000;
+        await tryClickCaptchaCheckbox(page, device);
+        if (await captchaCleared(page, 'after re-checkbox')) {
+          return await finishClear('  ✓ Yandex CAPTCHA cleared after re-checkbox.');
+        }
+      }
+      if (manualVision.enabled && Date.now() >= nextVisionAt) {
+        nextVisionAt = Date.now() + 8000;
+        const isSilhouette = await page.$('.AdvancedCaptcha_silhouette').catch(() => null);
+        if (isSilhouette) {
+          await isSilhouette.dispose().catch(() => {});
+          const silhouette = await solveYandexSilhouette(manualVision, page, {
+            isCleared: async () => await captchaCleared(page, 'during silhouette solving'),
+            sleep,
+            device,
+          });
+          if (silhouette.cleared) {
+            console.log('  ✓ Yandex CAPTCHA cleared by local silhouette solver.');
+            return true;
+          }
+        } else {
+          const vision = await solveYandexImages(page, {
+            isCleared: async () => await captchaCleared(page, 'during vision solving'),
+            isExpired: async () => false,
+            sleep,
+            device,
+            config: { ...manualVision, budgetMs: 20000, maxRounds: 4 },
+          });
+          if (vision.cleared) {
+            console.log('  ✓ Yandex CAPTCHA cleared by local vision solver.');
+            return true;
+          }
+        }
+      }
+    }
+    console.log('  ✗ Yandex CAPTCHA manual-only window expired without a human solution.');
+    return false;
+  }
   const checkboxPassed = await tryClickCaptchaCheckbox(page, device);
   if (await captchaCleared(page, 'after checkbox/navigation')) return true;
   if (checkboxPassed) console.log('  Checkbox redirected, but CAPTCHA is still active.');
@@ -778,6 +859,30 @@ async function solveCaptcha(page, proxyAuth, device = 'desktop', label = 'captch
       } catch (e) {
         console.log(`  ⚠️ retpath redirect failed: ${e.message}`);
       }
+    }
+  }
+
+  // Silhouette captcha («Нажмите в таком порядке») ships the same hidden pow
+  // inputs (rdata/pdata/picasso/tdata) as the checkbox/pow variant, so the
+  // hasImageChallenge heuristic below would misclassify it and skip vision.
+  // Detect the dedicated marker first and solve it with local Qwen3-VL.
+  const silhouetteMarker = await page.$('.AdvancedCaptcha_silhouette').catch(() => null);
+  if (silhouetteMarker) {
+    await silhouetteMarker.dispose().catch(() => {});
+    const silhouetteVision = loadVisionConfig();
+    if (silhouetteVision.enabled) {
+      console.log('  ↷ Silhouette captcha detected — solving with local Qwen3-VL...');
+      await ensureVisionService(silhouetteVision);
+      const silhouette = await solveYandexSilhouette(silhouetteVision, page, {
+        isCleared: async () => await captchaCleared(page, 'during silhouette solving'),
+        sleep,
+        device,
+      });
+      if (silhouette.cleared) {
+        console.log('  ✓ Yandex CAPTCHA cleared by local silhouette solver.');
+        return true;
+      }
+      console.log(`  ↷ Silhouette solver did not clear the wall (${silhouette.reason}) — continuing.`);
     }
   }
 
@@ -852,8 +957,43 @@ async function solveCaptcha(page, proxyAuth, device = 'desktop', label = 'captch
   }
 
   console.log('  Checkbox stage failed — solving image captcha via Python solver...');
+
+  // Image-grid SmartCaptcha: try the local Qwen3-VL solver first (mirrors the
+  // Google path). isCleared re-confirms the wall is still up; a mid-solve
+  // redirect to the fast-variant wall stops vision solving.
+  const visionConfig = loadVisionConfig();
+  if (visionConfig.enabled) {
+    console.log(`  Yandex CAPTCHA: attempting local vision solver (${visionConfig.model})...`);
+    const vision = await solveYandexImages(page, {
+      isCleared: async () => await captchaCleared(page, 'during vision solving'),
+      isExpired: async () => page.url().includes('showcaptchafast'),
+      sleep,
+      device,
+    });
+    if (vision.cleared) {
+      console.log('  ✓ Yandex CAPTCHA cleared by local vision solver.');
+      return true;
+    }
+    console.log(`  ↷ Vision solver did not clear the wall (${vision.reason}) — trying OCR/Python solver...`);
+  }
+
   const imageB64 = await getCaptchaImageBase64(page);
-  const token = await solveCaptchaWithPython(page, proxyAuth, 3, imageB64);
+
+  // Text captcha: try the local Qwen3-VL OCR first, then CapMonster fallback.
+  let token = null;
+  if (imageB64 && visionConfig && visionConfig.enabled) {
+    try {
+      await ensureVisionService(visionConfig);
+      const ocrText = await solveYandexText(visionConfig, Buffer.from(imageB64, 'base64'));
+      console.log(`  🔤 Qwen3-VL OCR: ${ocrText}`);
+      token = ocrText;
+    } catch (e) {
+      console.log(`  ⚠️ Qwen3-VL OCR failed: ${e.message} — falling back to CapMonster`);
+    }
+  }
+  if (!token) {
+    token = await solveCaptchaWithPython(page, proxyAuth, 3, imageB64);
+  }
   if (token === CAPTCHA_ALREADY_CLEARED || await captchaCleared(page, 'before applying image answer')) return true;
   if (!token) return false;
   console.log('  🔑 Applying captcha solution to page...');
@@ -871,10 +1011,10 @@ function encodeQueryText(query) {
 async function trySearchViaURL(query, browser, proxyAuth, device = 'desktop') {
   const text = encodeQueryText(query);
   const urls = [
-    `https://yandex.ru/search/?text=${text}&lr=213`,
-    `https://yandex.ru/search/?text=${text}&auto-direct=true`,
+    withYandexSearchRegion(`https://yandex.ru/search/?text=${text}`),
+    withYandexSearchRegion(`https://yandex.ru/search/?text=${text}&auto-direct=true`),
     // yandex.ru (NOT search.yandex.ru — that host trips the captcha wall)
-    `https://yandex.ru/yandsearch?text=${text}&lr=213`,
+    withYandexSearchRegion(`https://yandex.ru/yandsearch?text=${text}`),
   ];
   let lastFailure = null;
 
@@ -1528,12 +1668,12 @@ async function runSearchAndVisit(browser, proxyAuth, searchQuery, targetDomain, 
       if (!searchFound) {
         console.log('  Search form could not complete the query; using direct search URL...');
         // Direct Yandex search URL — the most reliable method
-        const directUrl = `https://yandex.ru/search/?text=${encodeQueryText(searchQuery)}&lr=213`;
+        const directUrl = withYandexSearchRegion(`https://yandex.ru/search/?text=${encodeQueryText(searchQuery)}`);
         await gotoWithRetry(mainPage, directUrl, { waitUntil: 'domcontentloaded', timeout: 45000 });
       }
     } else {
       console.log('  Warm-up hit captcha — going straight to direct SERP URL...');
-      const directUrl = `https://yandex.ru/search/?text=${encodeQueryText(searchQuery)}&lr=213`;
+      const directUrl = withYandexSearchRegion(`https://yandex.ru/search/?text=${encodeQueryText(searchQuery)}`);
       await gotoWithRetry(mainPage, directUrl, { waitUntil: 'domcontentloaded', timeout: 45000 });
     }
 
@@ -1597,7 +1737,7 @@ async function runSearchAndVisit(browser, proxyAuth, searchQuery, targetDomain, 
 
         if (!hasResults) {
           console.log('No results on current page, trying direct search...');
-          const directUrl = `https://yandex.ru/search/?text=${encodeQueryText(searchQuery)}&lr=213`;
+          const directUrl = withYandexSearchRegion(`https://yandex.ru/search/?text=${encodeQueryText(searchQuery)}`);
           await gotoWithRetry(mainPage, directUrl, {
             waitUntil: 'domcontentloaded',
             timeout: 45000
@@ -1634,10 +1774,21 @@ async function runSearchAndVisit(browser, proxyAuth, searchQuery, targetDomain, 
     let visitResult = null;
     let scannedPages = 0;
     let paginationFailure = null;
-    const firstSearchPage = await readSearchPage(activePage);
-    const searchBase = firstSearchPage.url;
+    let firstSearchPage = await readSearchPage(activePage);
+    const searchBase = withYandexSearchRegion(firstSearchPage.url);
+    if (!searchBase) return failedVisit('initial-search-page-unconfirmed');
     const actualQuery = new URL(searchBase).searchParams.get('text');
     if (!confirmedSearchPage(firstSearchPage, 1, actualQuery)) return failedVisit('initial-search-page-unconfirmed');
+    if (firstSearchPage.url !== searchBase) {
+      console.log('  Opening the results for Kazan (lr=43).');
+      await gotoWithRetry(activePage, searchBase, { waitUntil: 'domcontentloaded', timeout: 45000 });
+      firstSearchPage = await readSearchPage(activePage);
+      if (!confirmedSearchPage(firstSearchPage, 1, actualQuery)) return failedVisit('regional-search-page-unconfirmed');
+      const actualRegion = new URL(firstSearchPage.url).searchParams.get('lr');
+      if (actualRegion && actualRegion !== new URL(searchBase).searchParams.get('lr')) {
+        return failedVisit('initial-search-region-mismatch');
+      }
+    }
     const seenResults = new Set([firstSearchPage.signature]);
 
     for (let pageNum = 1; pageNum <= MAX_PAGES && !visitResult; pageNum++) {

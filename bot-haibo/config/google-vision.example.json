@@ -1,0 +1,8 @@
+{
+  "enabled": false,
+  "tileCheck": true,
+  "provider": "openai",
+  "url": "http://127.0.0.1:11435",
+  "model": "qwen3-vl:8b-instruct",
+  "sshHost": ""
+}
